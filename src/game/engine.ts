@@ -7,9 +7,11 @@ import {
   createBridgeSegment,
   createGateMesh,
   createGiantBoss,
+  createGrenadeVisual,
   createTireStackObstacle,
   CrateVisual,
   GateVisual,
+  GrenadeVisual,
   InstancedCrowdRenderer,
   SharedAssets,
 } from './models';
@@ -23,11 +25,15 @@ import {
 } from './textures';
 import {
   GamePhase,
+  GameSettings,
   GateOp,
+  getLevelDifficulty,
+  getUpgradeCost,
   HudSnapshot,
-  MAX_STAGES,
   PopupTone,
   ScreenPopup,
+  UpgradeKey,
+  UpgradeLevels,
   WEAPONS,
 } from './types';
 
@@ -114,8 +120,23 @@ interface BossState {
   hp: number;
   maxHp: number;
   attackCooldown: number;
+  grenadeCooldown: number;
+  throwAnim: number;
   hitFlash: number;
   visual: BossVisual;
+}
+
+interface GrenadeEntity {
+  startX: number;
+  startY: number;
+  startZ: number;
+  targetX: number;
+  targetZ: number;
+  elapsed: number;
+  duration: number;
+  arcHeight: number;
+  radius: number;
+  visual: GrenadeVisual;
 }
 
 // Reusable math objects (zero GC in loop)
@@ -175,14 +196,31 @@ export class BridgeGameEngine {
   private phase: GamePhase = 'menu';
   private stage = 1;
   private unlockedStage = 1;
-  private campaignCleared = false;
   private stageLength = 180;
   private squadCenterZ = 0;
   private squadCenterX = 0;
   private targetCenterX = 0;
+  private dampedZoom = 0;
   private squadCount = 1;
   private peakSquad = 1;
   private weaponLevel = 1;
+  private equippedStartingWeapon = 1;
+  private unlockedWeapons: number[] = [1];
+  private coins = 0;
+  private runCoins = 0;
+  private upgrades: UpgradeLevels = {
+    startSquad: 0,
+    firepower: 0,
+    fireRate: 0,
+    coinBonus: 0,
+  };
+  private settings: GameSettings = {
+    soundEnabled: true,
+    volume: 0.65,
+    sensitivity: 1.0,
+    controlMode: 'drag',
+    highQuality: true,
+  };
   private score = 0;
   private bestScore = 0;
   private enemiesDefeated = 0;
@@ -194,6 +232,7 @@ export class BridgeGameEngine {
   private obstacles: ObstacleEntity[] = [];
   private bullets: Bullet[] = [];
   private particles: Particle[] = [];
+  private grenades: GrenadeEntity[] = [];
   private boss: BossState | null = null;
 
   private fireTimer = 0;
@@ -204,6 +243,7 @@ export class BridgeGameEngine {
 
   // Input state
   private pointerDown = false;
+  private activePointerId: number | null = null;
   private lastPointerX = 0;
   private keys = { left: false, right: false };
 
@@ -216,29 +256,87 @@ export class BridgeGameEngine {
     this.onHudUpdate = onHudUpdate;
     this.onPopup = onPopup;
 
-    try {
-      const savedBest = localStorage.getItem('bridge_brigade_best');
-      if (savedBest) this.bestScore = parseInt(savedBest, 10) || 0;
-      const savedUnlock = localStorage.getItem('bridge_brigade_unlocked');
-      if (savedUnlock) {
-        this.unlockedStage = THREE.MathUtils.clamp(
-          parseInt(savedUnlock, 10) || 1,
-          1,
-          MAX_STAGES,
-        );
-      }
-      const savedCleared = localStorage.getItem('bridge_brigade_cleared');
-      if (savedCleared === '1') this.campaignCleared = true;
-    } catch {
-      // ignore storage failure
-    }
+    this.loadPersistentData();
 
     this.initRendererAndScene();
     if (!this.renderer) return;
     this.initPools();
+    this.applySettingsToRenderer();
     this.setupLevel(1, 'menu');
     this.bindEvents();
     this.startLoop();
+  }
+
+  private loadPersistentData(): void {
+    try {
+      const savedBest = localStorage.getItem('bridge_brigade_best');
+      if (savedBest) this.bestScore = parseInt(savedBest, 10) || 0;
+      const savedCoins = localStorage.getItem('bridge_brigade_coins');
+      if (savedCoins) this.coins = Math.max(0, parseInt(savedCoins, 10) || 0);
+      const savedWeapons = localStorage.getItem('bridge_brigade_weapons');
+      if (savedWeapons) {
+        const parsed = JSON.parse(savedWeapons) as number[];
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          this.unlockedWeapons = Array.from(new Set([1, ...parsed]));
+        }
+      }
+      const savedEquipped = localStorage.getItem('bridge_brigade_equipped_weapon');
+      if (savedEquipped) {
+        const lvl = parseInt(savedEquipped, 10) || 1;
+        if (this.unlockedWeapons.includes(lvl)) this.equippedStartingWeapon = lvl;
+      }
+      const savedUpgrades = localStorage.getItem('bridge_brigade_upgrades');
+      if (savedUpgrades) {
+        const parsed = JSON.parse(savedUpgrades) as Partial<UpgradeLevels>;
+        this.upgrades = {
+          startSquad: Math.max(0, parsed.startSquad ?? 0),
+          firepower: Math.max(0, parsed.firepower ?? 0),
+          fireRate: Math.max(0, parsed.fireRate ?? 0),
+          coinBonus: Math.max(0, parsed.coinBonus ?? 0),
+        };
+      }
+      const savedSettings = localStorage.getItem('bridge_brigade_settings');
+      if (savedSettings) {
+        const parsed = JSON.parse(savedSettings) as Partial<GameSettings>;
+        this.settings = {
+          soundEnabled: parsed.soundEnabled ?? true,
+          volume: THREE.MathUtils.clamp(parsed.volume ?? 0.65, 0, 1),
+          sensitivity: THREE.MathUtils.clamp(parsed.sensitivity ?? 1.0, 0.5, 2.0),
+          controlMode: parsed.controlMode === 'follow' ? 'follow' : 'drag',
+          highQuality: parsed.highQuality ?? true,
+        };
+      }
+    } catch {
+      // ignore storage failure
+    }
+    this.sound.setVolume(this.settings.volume);
+    this.sound.setMuted(!this.settings.soundEnabled);
+  }
+
+  private savePersistentData(): void {
+    try {
+      localStorage.setItem('bridge_brigade_best', String(this.bestScore));
+      localStorage.setItem('bridge_brigade_unlocked', String(this.unlockedStage));
+      localStorage.setItem('bridge_brigade_coins', String(this.coins));
+      localStorage.setItem('bridge_brigade_weapons', JSON.stringify(this.unlockedWeapons));
+      localStorage.setItem('bridge_brigade_equipped_weapon', String(this.equippedStartingWeapon));
+      localStorage.setItem('bridge_brigade_upgrades', JSON.stringify(this.upgrades));
+      localStorage.setItem('bridge_brigade_settings', JSON.stringify(this.settings));
+    } catch {
+      // ignore
+    }
+  }
+
+  private applySettingsToRenderer(): void {
+    if (!this.renderer || !this.sunLight) return;
+    const allowShadows = this.settings.highQuality && !this.isSoftwareGl;
+    this.renderer.shadowMap.enabled = allowShadows;
+    this.sunLight.castShadow = allowShadows;
+    this.renderer.setPixelRatio(
+      !this.settings.highQuality || this.isSoftwareGl
+        ? 1
+        : Math.min(window.devicePixelRatio, 2),
+    );
   }
 
   private initRendererAndScene(): void {
@@ -406,7 +504,7 @@ export class BridgeGameEngine {
         side: THREE.DoubleSide,
       }),
       shadowMat,
-      bulletGeo: new THREE.CapsuleGeometry(0.11, 0.55, 4, 6),
+      bulletGeo: new THREE.CapsuleGeometry(0.1, 0.22, 4, 6),
       particleGeo: new THREE.SphereGeometry(0.2, 6, 6),
     };
     this.sharedAssets.bulletGeo.rotateX(Math.PI / 2);
@@ -494,6 +592,11 @@ export class BridgeGameEngine {
       this.boss = null;
     }
 
+    this.grenades.forEach((g) => {
+      this.scene.remove(g.visual.group);
+    });
+    this.grenades = [];
+
     this.enemies = [];
     this.bullets.forEach((b) => (b.active = false));
     this.particles.forEach((p) => (p.active = false));
@@ -504,35 +607,50 @@ export class BridgeGameEngine {
   private setupLevel(stageNum: number, initialPhase: GamePhase, resetRunStats = true): void {
     this.clearStageObjects();
 
-    const clampedStage = THREE.MathUtils.clamp(stageNum, 1, MAX_STAGES);
-    this.stage = clampedStage;
+    const safeStage = Math.max(1, Math.floor(stageNum));
+    this.stage = safeStage;
     this.phase = initialPhase;
-    this.stageLength = 180 + (clampedStage - 1) * 24;
+    this.stageLength = 180 + Math.min(160, (safeStage - 1) * 18);
     this.squadCenterZ = 0;
     this.squadCenterX = 0;
     this.targetCenterX = 0;
+    this.dampedZoom = 0;
     this.fireTimer = 0;
     this.screenShake = 0;
     this.obstacleHitCooldown = 0;
+    this.runCoins = 0;
 
-    if (resetRunStats || clampedStage === 1) {
+    // Subtle sky atmosphere variation per stage tier
+    const skyColors = [0x5ec5f7, 0x38bdf8, 0x60a5fa, 0x7dd3fc, 0x818cf8];
+    const skyHex = skyColors[(safeStage - 1) % skyColors.length];
+    if (this.scene) {
+      this.scene.background = new THREE.Color(skyHex);
+      if (this.scene.fog instanceof THREE.Fog) {
+        this.scene.fog.color.setHex(skyHex);
+      }
+    }
+
+    if (resetRunStats) {
       this.score = 0;
       this.enemiesDefeated = 0;
       this.barrelsBroken = 0;
-      this.weaponLevel = 1;
-      this.peakSquad = 1;
+      this.weaponLevel = this.equippedStartingWeapon;
+      this.peakSquad = 1 + this.upgrades.startSquad;
+    } else {
+      this.weaponLevel = Math.max(this.weaponLevel, this.equippedStartingWeapon);
     }
 
-    // Start each stage with 1 soldier (squad multiplies via gates)
+    // Start each stage with 1 + StartSquad upgrade soldiers
+    const startCount = 1 + this.upgrades.startSquad;
     this.units = [];
-    this.setSquadCount(1, false);
+    this.setSquadCount(startCount, false);
 
     // Reposition bridge segments from start
     this.bridgeSegments.forEach((seg, i) => {
       seg.position.z = -i * this.segmentLength;
     });
 
-    this.generateStageEntities(clampedStage);
+    this.generateStageEntities(safeStage);
     this.syncCrowdTransforms(0);
     this.emitHud();
   }
@@ -543,30 +661,30 @@ export class BridgeGameEngine {
     const gateW = ROAD_HALF - 0.35;
 
     let idCounter = 1;
-    // Exact +20% compounded difficulty increase per level
-    const diff = Math.pow(1.2, stageNum - 1);
+    // Exact +20% compounded difficulty increase per level (unlimited)
+    const diff = getLevelDifficulty(stageNum);
+    const packDensityScale = Math.min(2.6, 1 + (stageNum - 1) * 0.16);
 
     // 1. Opening Hook: Guaranteed friendly gate pair right in view
     this.spawnGate(idCounter++, laneLeft, -18, gateW, 'add', 2);
     this.spawnGate(idCounter++, laneRight, -18, gateW, 'add', 1);
 
     // First small red enemy vanguard
-    this.spawnEnemyPack(0, -30, Math.round(3 * diff), 2.6);
+    this.spawnEnemyPack(0, -30, Math.min(24, Math.round(3 * packDensityScale)), 2.6);
 
     // 2. Main track sections every ~21m
     let z = -44;
     let waveIndex = 0;
-    let nextWeaponTier = Math.min(WEAPONS.length, 2);
+    let nextWeaponTier = Math.min(WEAPONS.length, Math.max(2, this.equippedStartingWeapon + 1));
 
     while (z > -(this.stageLength - 32)) {
       const pattern = waveIndex % 4;
 
       if (pattern === 0) {
-        // Dual Gate Choice: Good vs Bad OR Risk vs Reward
         const leftIsGood = Math.random() > 0.45;
-        const goodOp: GateOp = Math.random() > 0.65 ? 'mul' : 'add';
-        const goodVal = goodOp === 'mul' ? 2 : 3 + Math.floor(Math.random() * 4);
-        const badVal = Math.max(3, Math.round((3 + Math.random() * 4) * diff));
+        const goodOp: GateOp = Math.random() > 0.62 ? 'mul' : 'add';
+        const goodVal = goodOp === 'mul' ? 2 : 3 + Math.floor(Math.random() * 5);
+        const badVal = Math.max(3, Math.round((3 + Math.random() * 4) * Math.min(8, diff)));
 
         this.spawnGate(
           idCounter++,
@@ -588,11 +706,10 @@ export class BridgeGameEngine {
         this.spawnEnemyPack(
           leftIsGood ? laneRight : laneLeft,
           z - 9,
-          Math.round((5 + waveIndex) * diff),
+          Math.min(26, Math.round((5 + waveIndex) * packDensityScale)),
           3.1,
         );
       } else if (pattern === 1) {
-        // Shootable Weapon Barrel / Tire Stack + flanking enemy squad
         const side = waveIndex % 2 === 0 ? -1 : 1;
         const kind = nextWeaponTier >= 3 ? 'tires' : 'barrel';
         const baseHp = kind === 'tires' ? 250 : 160;
@@ -607,7 +724,6 @@ export class BridgeGameEngine {
         );
         nextWeaponTier = Math.min(WEAPONS.length, nextWeaponTier + 1);
 
-        // Blocking barrel on opposite side
         this.spawnObstacle(
           idCounter++,
           'barrel',
@@ -617,17 +733,16 @@ export class BridgeGameEngine {
           null,
         );
 
-        this.spawnEnemyPack(0, z - 11, Math.round((7 + waveIndex) * diff), 4.0);
+        this.spawnEnemyPack(0, z - 11, Math.min(28, Math.round((7 + waveIndex) * packDensityScale)), 4.0);
       } else if (pattern === 2) {
-        // Double multiplier / addition gates + dense enemy horde
-        const isMul = Math.random() > 0.52;
+        const isMul = Math.random() > 0.5;
         this.spawnGate(
           idCounter++,
           laneLeft,
           z,
           gateW,
           isMul ? 'mul' : 'add',
-          isMul ? 2 : 4 + Math.floor(stageNum * 0.5),
+          isMul ? 2 : 4 + Math.min(10, Math.floor(stageNum * 0.6)),
         );
         this.spawnGate(
           idCounter++,
@@ -638,9 +753,8 @@ export class BridgeGameEngine {
           2 + Math.floor(Math.random() * 4),
         );
 
-        this.spawnEnemyPack(0, z - 10, Math.round((10 + waveIndex * 1.5) * diff), 4.8);
+        this.spawnEnemyPack(0, z - 10, Math.min(30, Math.round((10 + waveIndex * 1.4) * packDensityScale)), 4.8);
       } else {
-        // Weapon Tire Stack + Red Hazard Gate + Enemy Wave
         const side = Math.random() > 0.5 ? 1 : -1;
         this.spawnObstacle(
           idCounter++,
@@ -658,16 +772,16 @@ export class BridgeGameEngine {
           z,
           gateW * 0.9,
           'sub',
-          Math.max(4, Math.round((4 + Math.random() * 3) * diff)),
+          Math.max(4, Math.round((4 + Math.random() * 3) * Math.min(8, diff))),
         );
-        this.spawnEnemyPack(0, z - 11, Math.round((8 + waveIndex * 1.2) * diff), 4.5);
+        this.spawnEnemyPack(0, z - 11, Math.min(28, Math.round((8 + waveIndex * 1.2) * packDensityScale)), 4.5);
       }
 
       z -= 21;
       waveIndex++;
     }
 
-    // 3. Final Boss & Honor Guard at end of bridge (+20% HP per stage)
+    // 3. Final Boss & Honor Guard at end of bridge (+20% HP per level)
     const bossZ = -this.stageLength;
     const bossMaxHp = Math.round(680 * diff);
     const bossVisual = createGiantBoss(bossMaxHp, this.sharedAssets.shadowMat);
@@ -681,13 +795,15 @@ export class BridgeGameEngine {
       z: bossZ,
       hp: bossMaxHp,
       maxHp: bossMaxHp,
-      attackCooldown: 1.15 / Math.pow(1.06, stageNum - 1),
+      attackCooldown: Math.max(0.55, 1.15 / Math.pow(1.05, stageNum - 1)),
+      grenadeCooldown: 0.75,
+      throwAnim: 0,
       hitFlash: 0,
       visual: bossVisual,
     };
 
     // Guard horde in front of the Boss
-    this.spawnEnemyPack(0, bossZ + 11, Math.round(14 * diff), 4.8);
+    this.spawnEnemyPack(0, bossZ + 11, Math.min(35, Math.round(14 * packDensityScale)), 4.8);
   }
 
   private spawnGate(
@@ -743,9 +859,9 @@ export class BridgeGameEngine {
   }
 
   private spawnEnemyPack(centerX: number, centerZ: number, count: number, spreadX: number): void {
-    const diff = Math.pow(1.2, this.stage - 1);
+    const diff = getLevelDifficulty(this.stage);
     const enemyHp = Math.round(20 * diff);
-    const speedScale = Math.pow(1.06, this.stage - 1);
+    const speedScale = Math.min(2.0, Math.pow(1.05, this.stage - 1));
 
     for (let i = 0; i < count; i++) {
       const row = Math.floor(i / 5);
@@ -761,7 +877,7 @@ export class BridgeGameEngine {
         z: ez,
         hp: enemyHp,
         phase: Math.random() * Math.PI * 2,
-        speed: (3.0 + Math.random() * 0.5) * speedScale,
+        speed: (3.0 + Math.random() * 0.45) * speedScale,
       });
     }
   }
@@ -772,25 +888,25 @@ export class BridgeGameEngine {
       this.phase = 'playing';
       this.emitHud();
     } else if (this.phase === 'victory') {
-      if (this.stage < MAX_STAGES) {
-        this.setupLevel(this.stage + 1, 'playing', false);
-      } else {
-        // Restart campaign from Level 1 after clearing Level 5
-        this.setupLevel(1, 'playing', true);
-      }
+      this.setupLevel(this.stage + 1, 'playing', false);
     } else if (this.phase === 'gameover') {
       this.setupLevel(this.stage, 'playing', true);
     }
   }
 
-  public selectStage(stageNum: number): void {
+  public restartCurrentLevel(): void {
     this.sound.unlock();
-    const allowed = THREE.MathUtils.clamp(stageNum, 1, this.unlockedStage);
-    this.setupLevel(allowed, 'playing', true);
+    this.setupLevel(this.stage, 'playing', true);
+  }
+
+  public restartFromLevel1(): void {
+    this.sound.unlock();
+    this.setupLevel(1, 'playing', true);
   }
 
   public goToMenu(): void {
-    this.setupLevel(this.stage, 'menu', true);
+    const nextStage = this.phase === 'victory' ? this.stage + 1 : this.stage;
+    this.setupLevel(nextStage, 'menu', true);
   }
 
   public restartGame(): void {
@@ -811,8 +927,95 @@ export class BridgeGameEngine {
   public toggleMute(): boolean {
     this.sound.unlock();
     const muted = this.sound.toggleMute();
+    this.settings.soundEnabled = !muted;
+    this.savePersistentData();
     this.emitHud();
     return muted;
+  }
+
+  public unlockOrEquipWeapon(level: number): boolean {
+    this.sound.unlock();
+    const cfg = WEAPONS.find((w) => w.level === level);
+    if (!cfg) return false;
+
+    if (this.unlockedWeapons.includes(level)) {
+      this.equippedStartingWeapon = level;
+      if (this.phase === 'menu' || this.phase === 'paused') {
+        this.weaponLevel = level;
+      }
+      this.sound.playGatePositive(false);
+      this.savePersistentData();
+      this.emitHud();
+      return true;
+    }
+
+    if (this.coins < cfg.unlockCost) {
+      this.sound.playGateNegative();
+      return false;
+    }
+
+    this.coins -= cfg.unlockCost;
+    this.unlockedWeapons.push(level);
+    this.equippedStartingWeapon = level;
+    if (this.phase === 'menu' || this.phase === 'paused') {
+      this.weaponLevel = level;
+    }
+    this.sound.playWeaponUpgrade();
+    this.savePersistentData();
+    this.emitHud();
+    return true;
+  }
+
+  public buyUpgrade(key: UpgradeKey): boolean {
+    this.sound.unlock();
+    const currentLevel = this.upgrades[key];
+    const cost = getUpgradeCost(key, currentLevel);
+    if (this.coins < cost) {
+      this.sound.playGateNegative();
+      return false;
+    }
+
+    this.coins -= cost;
+    this.upgrades[key] = currentLevel + 1;
+    this.sound.playWeaponUpgrade();
+    this.savePersistentData();
+
+    if (key === 'startSquad') {
+      if (this.phase === 'menu') {
+        this.setSquadCount(1 + this.upgrades.startSquad, true);
+      } else if (this.phase === 'paused') {
+        this.setSquadCount(this.squadCount + 1, true);
+      }
+    }
+    this.emitHud();
+    return true;
+  }
+
+  public updateSettings(patch: Partial<GameSettings>): void {
+    this.sound.unlock();
+    this.settings = { ...this.settings, ...patch };
+    this.sound.setVolume(this.settings.volume);
+    this.sound.setMuted(!this.settings.soundEnabled);
+    this.applySettingsToRenderer();
+    this.savePersistentData();
+    this.emitHud();
+  }
+
+  public resetProgress(): void {
+    this.sound.unlock();
+    this.coins = 0;
+    this.unlockedStage = 1;
+    this.bestScore = 0;
+    this.unlockedWeapons = [1];
+    this.equippedStartingWeapon = 1;
+    this.upgrades = {
+      startSquad: 0,
+      firepower: 0,
+      fireRate: 0,
+      coinBonus: 0,
+    };
+    this.savePersistentData();
+    this.setupLevel(1, 'menu', true);
   }
 
   private setSquadCount(newCount: number, popAnim = true): void {
@@ -983,8 +1186,8 @@ export class BridgeGameEngine {
       return;
     }
 
-    // Steering via keyboard
-    const steerSpeed = 12.5;
+    // Steering via keyboard (smooth velocity with sensitivity)
+    const steerSpeed = 14.5 * this.settings.sensitivity;
     if (this.keys.left) this.targetCenterX -= steerSpeed * dt;
     if (this.keys.right) this.targetCenterX += steerSpeed * dt;
     const margin = Math.min(2.2, 0.8 + Math.sqrt(this.units.length) * 0.16);
@@ -994,23 +1197,33 @@ export class BridgeGameEngine {
       ROAD_HALF - margin,
     );
 
-    this.squadCenterX = THREE.MathUtils.damp(this.squadCenterX, this.targetCenterX, 12, dt);
+    const prevCenterX = this.squadCenterX;
+    this.squadCenterX = THREE.MathUtils.damp(this.squadCenterX, this.targetCenterX, 18, dt);
+    const deltaCenterX = this.squadCenterX - prevCenterX;
 
-    // Boss activation check
+    // Carry squad units smoothly with lateral steering so there is zero elastic lag
+    for (let i = 0; i < this.units.length; i++) {
+      this.units[i].x += deltaCenterX;
+    }
+
+    // Boss activation check (walks ahead once squad closes within 22m)
     let forwardSpeed = 7.4;
     if (this.boss && !this.boss.defeated) {
       const distToBoss = this.squadCenterZ - this.boss.z;
-      if (distToBoss <= 20) {
+      if (distToBoss <= 22) {
         this.boss.active = true;
-        // Slow down as squad engages the Giant Boss
-        forwardSpeed = distToBoss > 8.5 ? 2.4 : 0;
+        forwardSpeed = distToBoss > 8.5 ? 5.8 : 4.2;
       }
     }
 
     this.squadCenterZ -= forwardSpeed * dt;
 
-    // 1. Crowd separation & spring-formation physics
-    this.updateCrowdPhysics(dt);
+    // 1. Sub-stepped crowd separation & formation physics (silky 60Hz+ stability)
+    const subSteps = dt > 0.022 ? 2 : 1;
+    const subDt = dt / subSteps;
+    for (let s = 0; s < subSteps; s++) {
+      this.updateCrowdPhysics(subDt);
+    }
 
     // 2. Auto-firing weapons
     this.updateFiring(dt);
@@ -1027,8 +1240,9 @@ export class BridgeGameEngine {
     // 6. Enemy horde movement & squad collisions
     this.updateEnemies(dt);
 
-    // 7. Giant Boss AI & combat
-    this.updateBoss(dt);
+    // 7. Giant Boss walk-ahead AI, grenades & combat
+    this.updateBoss(dt, forwardSpeed);
+    this.updateGrenades(dt);
 
     // 8. Particles & camera
     this.updateParticles(dt);
@@ -1048,9 +1262,9 @@ export class BridgeGameEngine {
 
     const minDist = 0.84;
     const minDistSq = minDist * minDist;
-    const repelK = 28;
-    const springK = 22;
-    const damping = Math.exp(-9 * dt);
+    const repelK = 26;
+    const springK = 26;
+    const damping = Math.exp(-11 * dt);
 
     // Formation target + spring
     for (let i = 0; i < n; i++) {
@@ -1110,12 +1324,13 @@ export class BridgeGameEngine {
   private updateFiring(dt: number): void {
     if (this.squadCount <= 0) return;
     const weapon = WEAPONS[Math.min(this.weaponLevel - 1, WEAPONS.length - 1)];
+    const fireRateMult = 1 + this.upgrades.fireRate * 0.1;
+    const damageMult = 1 + this.upgrades.firepower * 0.15;
 
     this.fireTimer -= dt;
     if (this.fireTimer > 0) return;
-    this.fireTimer = weapon.fireInterval;
+    this.fireTimer = weapon.fireInterval / fireRateMult;
 
-    // Representative shooters from front/spread of squad so bullets look dense and clear
     const maxShooters = Math.min(this.units.length, 24);
     const step = Math.max(1, Math.floor(this.units.length / maxShooters));
     const bonusMultiplier = this.squadCount / Math.max(1, maxShooters);
@@ -1140,9 +1355,9 @@ export class BridgeGameEngine {
         bullet.z = worldZ;
         bullet.vx = Math.sin(spreadOffset) * weapon.speed;
         bullet.vz = -Math.cos(spreadOffset) * weapon.speed;
-        bullet.damage = weapon.damage * Math.max(1, bonusMultiplier * 0.85);
+        bullet.damage = weapon.damage * damageMult * Math.max(1, bonusMultiplier * 0.85);
         bullet.color.setHex(weapon.bulletColor);
-        bullet.life = 0.85;
+        bullet.life = 16.5 / weapon.speed;
         firedAny = true;
       }
     }
@@ -1154,6 +1369,8 @@ export class BridgeGameEngine {
 
   private updateBullets(dt: number): void {
     let activeCount = 0;
+    const coinMult = 1 + this.upgrades.coinBonus * 0.2;
+
     for (let i = 0; i < this.bullets.length; i++) {
       const b = this.bullets[i];
       if (!b.active) continue;
@@ -1202,6 +1419,9 @@ export class BridgeGameEngine {
               this.enemies.splice(k, 1);
               this.enemiesDefeated++;
               this.score += 25;
+              const earned = Math.max(1, Math.round(3 * coinMult));
+              this.coins += earned;
+              this.runCoins += earned;
               this.sound.playEnemyDefeat();
             } else {
               this.spawnParticles(b.x, b.y, b.z, 0xfca5a5, 2, 3);
@@ -1253,6 +1473,10 @@ export class BridgeGameEngine {
     o.visual.group.visible = false;
     this.barrelsBroken++;
     this.score += 120;
+    const coinMult = 1 + this.upgrades.coinBonus * 0.2;
+    const earned = Math.round(16 * coinMult);
+    this.coins += earned;
+    this.runCoins += earned;
     this.screenShake = Math.max(this.screenShake, 0.25);
     this.sound.playCrateBreak();
     this.spawnParticles(
@@ -1272,10 +1496,10 @@ export class BridgeGameEngine {
         this.emitWorldPopup(o.x, 3.0, o.z, `Lv${cfg.level} ${cfg.name}!`, 'weapon');
       } else {
         this.setSquadCount(this.squadCount + 5);
-        this.emitWorldPopup(o.x, 2.8, o.z, '+5 Squad!', 'positive');
+        this.emitWorldPopup(o.x, 2.8, o.z, `+5 Squad · +${earned}c`, 'positive');
       }
     } else {
-      this.emitWorldPopup(o.x, 2.2, o.z, '+120', 'positive');
+      this.emitWorldPopup(o.x, 2.2, o.z, `+${earned} Coins`, 'coin');
     }
     this.emitHud();
   }
@@ -1411,15 +1635,116 @@ export class BridgeGameEngine {
     }
   }
 
-  private updateBoss(dt: number): void {
+  private launchBossGrenade(squadForwardSpeed: number, xOffset: number): void {
+    if (!this.boss) return;
+    const b = this.boss;
+    const dist = Math.max(6, this.squadCenterZ - b.z);
+    const isLongRange = dist > 26;
+    const stageSpeedScale = Math.pow(1.04, Math.min(18, this.stage - 1));
+    const flightDuration = isLongRange
+      ? Math.min(2.15, 1.35 + dist * 0.011)
+      : Math.max(0.95, 1.38 / stageSpeedScale);
+    const arcHeight = isLongRange
+      ? Math.min(13.5, 5.2 + dist * 0.11)
+      : 4.8 + Math.random() * 1.4;
+    const radius = Math.min(2.65, 2.1 + (this.stage - 1) * 0.05);
+
+    const leadFactor = isLongRange ? 0.85 : 0.72;
+    const leadZ = this.squadCenterZ - squadForwardSpeed * flightDuration * leadFactor;
+    const targetX = THREE.MathUtils.clamp(
+      this.squadCenterX + xOffset + (Math.random() - 0.5) * 1.4,
+      -ROAD_HALF + 1.35,
+      ROAD_HALF - 1.35,
+    );
+    const targetZ = Math.max(b.z + 4.5, leadZ);
+
+    const visual = createGrenadeVisual(radius);
+    const startX = b.x - 2.1;
+    const startY = 4.4;
+    const startZ = b.z + 0.6;
+    visual.grenadeMesh.position.set(startX, startY, startZ);
+    visual.targetGroup.position.set(targetX, 0, targetZ);
+    this.scene.add(visual.group);
+
+    this.grenades.push({
+      startX,
+      startY,
+      startZ,
+      targetX,
+      targetZ,
+      elapsed: 0,
+      duration: flightDuration,
+      arcHeight,
+      radius,
+      visual,
+    });
+  }
+
+  private updateGrenades(dt: number): void {
+    for (let i = this.grenades.length - 1; i >= 0; i--) {
+      const g = this.grenades[i];
+      g.elapsed += dt;
+      const t = Math.min(1, g.elapsed / g.duration);
+
+      const gx = THREE.MathUtils.lerp(g.startX, g.targetX, t);
+      const gz = THREE.MathUtils.lerp(g.startZ, g.targetZ, t);
+      const gy =
+        THREE.MathUtils.lerp(g.startY, 0.25, t) + Math.sin(t * Math.PI) * g.arcHeight;
+
+      g.visual.grenadeMesh.position.set(gx, gy, gz);
+      g.visual.grenadeMesh.rotation.x += dt * 9;
+      g.visual.grenadeMesh.rotation.z += dt * 6;
+
+      // Telegraph danger fill expands as grenade approaches impact
+      const fillScale = 0.08 + t * 0.92;
+      g.visual.fillDisc.scale.setScalar(fillScale);
+      g.visual.fillMat.opacity = 0.22 + t * 0.36;
+      g.visual.ringMat.opacity = 0.65 + Math.sin(g.elapsed * 22) * 0.25;
+
+      if (t >= 1) {
+        this.scene.remove(g.visual.group);
+        this.grenades.splice(i, 1);
+
+        // Explosion effects & AoE damage
+        this.sound.playGrenadeExplosion();
+        this.screenShake = Math.max(this.screenShake, 0.44);
+        this.spawnParticles(g.targetX, 0.55, g.targetZ, 0xf97316, 18, 10);
+        this.spawnParticles(g.targetX, 0.7, g.targetZ, 0xfef08a, 10, 8);
+        this.spawnParticles(g.targetX, 0.4, g.targetZ, 0xef4444, 10, 7);
+
+        let hits = 0;
+        const rSq = g.radius * g.radius;
+        for (let j = 0; j < this.units.length; j++) {
+          const u = this.units[j];
+          const wz = this.squadCenterZ + u.z;
+          const dx = u.x - g.targetX;
+          const dz = wz - g.targetZ;
+          const distSq = dx * dx + dz * dz;
+          if (distSq <= rSq) {
+            hits++;
+          } else if (distSq <= rSq * 2.2) {
+            const dist = Math.sqrt(distSq) || 0.1;
+            u.vx += (dx / dist) * 11;
+            u.vz += (dz / dist) * 11;
+          }
+        }
+
+        if (hits > 0 && this.squadCount > 0) {
+          const lost = Math.max(
+            1,
+            Math.min(hits, Math.max(2, Math.ceil(this.squadCount * 0.28))),
+          );
+          this.emitWorldPopup(g.targetX, 2.2, g.targetZ, `-${lost}`, 'boss');
+          this.setSquadCount(this.squadCount - lost, false);
+          this.emitHud();
+        }
+      }
+    }
+  }
+
+  private updateBoss(dt: number, squadForwardSpeed: number): void {
     if (!this.boss || this.boss.defeated) return;
     const b = this.boss;
-
-    // Idle stomp & weapon swing animation
-    const stomp = Math.sin(this.elapsed * 5.2);
-    b.visual.bodyPivot.position.y = Math.abs(stomp) * 0.22;
-    b.visual.leftArm.rotation.x = stomp * 0.35;
-    b.visual.rightArm.rotation.x = -stomp * 0.45;
 
     if (b.hitFlash > 0) {
       b.hitFlash = Math.max(0, b.hitFlash - dt);
@@ -1429,16 +1754,86 @@ export class BridgeGameEngine {
       b.visual.bodyPivot.scale.set(1, 1, 1);
     }
 
-    if (!b.active) return;
+    const distToSquad = this.squadCenterZ - b.z;
 
-    // Advance slowly toward squad if far
-    const dist = this.squadCenterZ - b.z;
-    if (dist > 4.8) {
-      b.z += 2.2 * dt;
-      b.x = THREE.MathUtils.damp(b.x, this.squadCenterX * 0.65, 2.5, dt);
-      b.visual.group.position.set(b.x, 0, b.z);
+    if (!b.active) {
+      // Idle stomp at his place before we run straight into him
+      const stomp = Math.sin(this.elapsed * 4.2);
+      b.visual.bodyPivot.position.y = Math.abs(stomp) * 0.16;
+      b.visual.leftLeg.rotation.x = 0;
+      b.visual.rightLeg.rotation.x = 0;
+      b.visual.rightArm.rotation.x = -stomp * 0.35;
+
+      // Starting from Level 8, boss launches grenades from his place before we reach him!
+      if (this.stage >= 8 && distToSquad <= 95 && distToSquad > 22) {
+        b.grenadeCooldown -= dt;
+        if (b.grenadeCooldown <= 0) {
+          b.grenadeCooldown = Math.max(1.35, 2.55 / Math.pow(1.04, this.stage - 8));
+          b.throwAnim = 0.45;
+          this.sound.playGrenadeLaunch();
+          this.launchBossGrenade(squadForwardSpeed, 0);
+        }
+      }
+
+      if (b.throwAnim > 0) {
+        b.throwAnim = Math.max(0, b.throwAnim - dt);
+        const p = 1 - b.throwAnim / 0.45;
+        b.visual.leftArm.rotation.x = -1.9 + p * 2.5;
+      } else {
+        b.visual.leftArm.rotation.x = stomp * 0.25;
+      }
+      return;
+    }
+
+    // Boss walks ahead along the bridge (-Z) while staying within short ammo range
+    const stageWalkBonus = Math.min(1.0, (this.stage - 1) * 0.08);
+    let walkSpeed = 4.6 + stageWalkBonus;
+    if (distToSquad < 8.8) {
+      walkSpeed = 6.0;
+    } else if (distToSquad > 12.8) {
+      walkSpeed = 1.4;
+    }
+
+    b.z -= walkSpeed * dt;
+    const weaveX = Math.sin(this.elapsed * 1.15) * (ROAD_HALF - 2.6);
+    b.x = THREE.MathUtils.damp(b.x, weaveX, 2.2, dt);
+    b.visual.group.position.set(b.x, 0, b.z);
+    b.visual.group.rotation.y = Math.sin(this.elapsed * 1.15) * 0.22;
+
+    // Articulated leg stride & body bounce
+    const strideCycle = this.elapsed * 7.4;
+    const stride = Math.sin(strideCycle) * 0.56;
+    b.visual.leftLeg.rotation.x = stride;
+    b.visual.rightLeg.rotation.x = -stride;
+    b.visual.bodyPivot.position.y = Math.abs(Math.sin(strideCycle)) * 0.26;
+    b.visual.rightArm.rotation.x = -stride * 0.45;
+
+    // Grenade launch AI
+    b.grenadeCooldown -= dt;
+    if (b.grenadeCooldown <= 0) {
+      b.grenadeCooldown = Math.max(0.85, 2.15 / Math.pow(1.06, this.stage - 1));
+      b.throwAnim = 0.45;
+      this.sound.playGrenadeLaunch();
+
+      if (this.stage >= 3) {
+        this.launchBossGrenade(squadForwardSpeed, -1.8);
+        this.launchBossGrenade(squadForwardSpeed, 1.8);
+      } else {
+        this.launchBossGrenade(squadForwardSpeed, 0);
+      }
+    }
+
+    // Left arm grenade wind-up & throw animation
+    if (b.throwAnim > 0) {
+      b.throwAnim = Math.max(0, b.throwAnim - dt);
+      const p = 1 - b.throwAnim / 0.45;
+      b.visual.leftArm.rotation.x = -1.9 + p * 2.5;
     } else {
-      // Mace slam attack!
+      b.visual.leftArm.rotation.x = stride * 0.45;
+    }
+
+    // Close-range mace slam if squad catches up right next to boss
+    if (distToSquad < 5.6) {
       b.attackCooldown -= dt;
       if (b.attackCooldown <= 0) {
         b.attackCooldown = 1.05;
@@ -1457,24 +1852,18 @@ export class BridgeGameEngine {
     if (!this.boss || this.boss.defeated) return;
     this.boss.defeated = true;
     this.boss.visual.group.visible = false;
-    this.score += Math.round((1000 + this.squadCount * 40) * Math.pow(1.2, this.stage - 1));
+    const diff = getLevelDifficulty(this.stage);
+    this.score += Math.round((1000 + this.squadCount * 40) * diff);
+    const coinMult = 1 + this.upgrades.coinBonus * 0.2;
+    const bossCoins = Math.round((80 + this.stage * 28) * coinMult);
+    this.coins += bossCoins;
+    this.runCoins += bossCoins;
     this.saveBestScore();
 
-    if (this.stage >= MAX_STAGES) {
-      this.campaignCleared = true;
-      try {
-        localStorage.setItem('bridge_brigade_cleared', '1');
-      } catch {
-        // ignore
-      }
-    } else if (this.stage + 1 > this.unlockedStage) {
+    if (this.stage + 1 > this.unlockedStage) {
       this.unlockedStage = this.stage + 1;
-      try {
-        localStorage.setItem('bridge_brigade_unlocked', String(this.unlockedStage));
-      } catch {
-        // ignore
-      }
     }
+    this.savePersistentData();
 
     this.screenShake = 0.55;
     this.sound.playBossDefeat();
@@ -1484,7 +1873,7 @@ export class BridgeGameEngine {
       this.boss.x,
       4.5,
       this.boss.z,
-      this.stage >= MAX_STAGES ? 'CAMPAIGN CLEAR!' : 'BOSS DEFEATED!',
+      `+${bossCoins} Coins!`,
       'weapon',
     );
 
@@ -1554,42 +1943,47 @@ export class BridgeGameEngine {
     this.sunLight.position.set(this.squadCenterX - 18, 32, this.squadCenterZ + 12);
     this.sunLight.target.position.set(this.squadCenterX, 0, this.squadCenterZ - 10);
 
-    // Smooth third-person camera following squad
+    // Smooth third-person camera tightly locked to forward Z (zero longitudinal jitter)
     this.screenShake = Math.max(0, this.screenShake - dt * 1.8);
     const shakeX = (Math.random() - 0.5) * this.screenShake * 0.8;
     const shakeY = (Math.random() - 0.5) * this.screenShake * 0.6;
 
-    const crowdSpreadZoom = Math.min(3.5, Math.sqrt(this.squadCount) * 0.34);
-    const camTargetX = this.squadCenterX * 0.38 + shakeX;
-    const camTargetY = 10.6 + crowdSpreadZoom * 0.55 + shakeY;
-    const camTargetZ = this.squadCenterZ + 13.4 + crowdSpreadZoom;
+    const targetZoom = Math.min(3.5, Math.sqrt(this.squadCount) * 0.34);
+    this.dampedZoom = THREE.MathUtils.damp(this.dampedZoom, targetZoom, 6, dt);
 
-    this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, camTargetX, 8, dt);
-    this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, camTargetY, 6, dt);
-    this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, camTargetZ, 8, dt);
+    const camTargetX = this.squadCenterX * 0.36 + shakeX;
+    const camTargetY = 10.6 + this.dampedZoom * 0.55 + shakeY;
+    const camTargetZ = this.squadCenterZ + 13.4 + this.dampedZoom;
+
+    this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, camTargetX, 12, dt);
+    this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, camTargetY, 8, dt);
+    this.camera.position.z = camTargetZ;
     this.camera.lookAt(this.squadCenterX * 0.3, 1.5, this.squadCenterZ - 12);
   }
 
   private emitHud(webglError: string | null = null): void {
-    const progress = THREE.MathUtils.clamp(
-      Math.round((-this.squadCenterZ / this.stageLength) * 100),
-      0,
-      100,
-    );
+    const rawProgress = Math.round((-this.squadCenterZ / this.stageLength) * 100);
+    const progress =
+      this.phase === 'victory' || this.boss?.defeated
+        ? 100
+        : THREE.MathUtils.clamp(rawProgress, 0, 99);
     const weapon = WEAPONS[Math.min(this.weaponLevel - 1, WEAPONS.length - 1)];
 
     this.onHudUpdate({
       phase: this.phase,
       stage: this.stage,
-      maxStages: MAX_STAGES,
-      unlockedStage: this.unlockedStage,
-      campaignCleared: this.campaignCleared,
-      difficultyMultiplier: Number(Math.pow(1.2, this.stage - 1).toFixed(2)),
+      difficultyMultiplier: Number(getLevelDifficulty(this.stage).toFixed(2)),
       progress,
       squadCount: this.squadCount,
       peakSquad: this.peakSquad,
       weaponLevel: this.weaponLevel,
       weaponName: weapon.name,
+      equippedStartingWeapon: this.equippedStartingWeapon,
+      unlockedWeapons: [...this.unlockedWeapons],
+      coins: this.coins,
+      runCoins: this.runCoins,
+      upgrades: { ...this.upgrades },
+      settings: { ...this.settings },
       score: this.score,
       bestScore: Math.max(this.bestScore, this.score),
       enemiesDefeated: this.enemiesDefeated,
@@ -1602,23 +1996,57 @@ export class BridgeGameEngine {
     });
   }
 
+  private updateTargetFromFollowPointer(clientX: number): void {
+    const rect = this.container.getBoundingClientRect();
+    const norm = THREE.MathUtils.clamp((clientX - rect.left) / Math.max(1, rect.width), 0, 1);
+    const centered = (norm - 0.5) * 2; // -1..1
+    const margin = Math.min(2.2, 0.8 + Math.sqrt(this.units.length) * 0.16);
+    const maxReach = ROAD_HALF - margin;
+    this.targetCenterX = THREE.MathUtils.clamp(
+      centered * maxReach * (0.9 + this.settings.sensitivity * 0.35),
+      -maxReach,
+      maxReach,
+    );
+  }
+
   private handlePointerDown = (e: PointerEvent): void => {
     this.sound.unlock();
     this.pointerDown = true;
+    this.activePointerId = e.pointerId;
     this.lastPointerX = e.clientX;
+    try {
+      this.renderer?.domElement.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore if capture unavailable
+    }
+    if (this.phase === 'playing' && this.settings.controlMode === 'follow') {
+      this.updateTargetFromFollowPointer(e.clientX);
+    }
   };
 
   private handlePointerMove = (e: PointerEvent): void => {
-    if (!this.pointerDown || this.phase !== 'playing') return;
+    if (this.phase !== 'playing') return;
+    if (this.settings.controlMode === 'follow') {
+      if (this.pointerDown || e.pointerType === 'mouse') {
+        this.updateTargetFromFollowPointer(e.clientX);
+      }
+      return;
+    }
+
+    if (!this.pointerDown) return;
     const dx = e.clientX - this.lastPointerX;
     this.lastPointerX = e.clientX;
     const width = this.container.clientWidth || window.innerWidth;
-    const sensitivity = (ROAD_WIDTH * 1.35) / Math.max(320, Math.min(width, 640));
-    this.targetCenterX += dx * sensitivity;
+    const dragFactor =
+      ((ROAD_WIDTH * 1.25) / Math.max(320, Math.min(width, 760))) *
+      this.settings.sensitivity;
+    this.targetCenterX += dx * dragFactor;
   };
 
-  private handlePointerUp = (): void => {
+  private handlePointerUp = (e: PointerEvent): void => {
+    if (this.activePointerId !== null && e.pointerId !== this.activePointerId) return;
     this.pointerDown = false;
+    this.activePointerId = null;
   };
 
   private handleKeyDown = (e: KeyboardEvent): void => {

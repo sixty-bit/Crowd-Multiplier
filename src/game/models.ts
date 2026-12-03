@@ -382,7 +382,89 @@ export interface BossVisual {
   hpLabel: DynamicLabel;
   leftArm: THREE.Group;
   rightArm: THREE.Group;
+  leftLeg: THREE.Group;
+  rightLeg: THREE.Group;
   bodyPivot: THREE.Group;
+}
+
+export interface GrenadeVisual {
+  group: THREE.Group;
+  grenadeMesh: THREE.Group;
+  targetGroup: THREE.Group;
+  fillDisc: THREE.Mesh;
+  fillMat: THREE.MeshBasicMaterial;
+  ringMat: THREE.MeshBasicMaterial;
+}
+
+export function createGrenadeVisual(radius: number): GrenadeVisual {
+  const group = new THREE.Group();
+
+  const grenadeMesh = new THREE.Group();
+  const bodyMat = new THREE.MeshStandardMaterial({
+    color: 0x1e293b,
+    metalness: 0.72,
+    roughness: 0.34,
+  });
+  const bandMat = new THREE.MeshStandardMaterial({
+    color: 0xdc2626,
+    emissive: 0x991b1b,
+    emissiveIntensity: 0.45,
+    roughness: 0.35,
+  });
+  const fuseMat = new THREE.MeshBasicMaterial({
+    color: 0xfef08a,
+  });
+
+  const body = new THREE.Mesh(new THREE.SphereGeometry(0.36, 12, 10), bodyMat);
+  body.castShadow = true;
+  grenadeMesh.add(body);
+
+  const belt = new THREE.Mesh(new THREE.TorusGeometry(0.35, 0.05, 8, 16), bandMat);
+  grenadeMesh.add(belt);
+
+  const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.14, 0.16, 10), bodyMat);
+  cap.position.y = 0.38;
+  grenadeMesh.add(cap);
+
+  const spark = new THREE.Mesh(new THREE.SphereGeometry(0.12, 8, 8), fuseMat);
+  spark.position.y = 0.5;
+  grenadeMesh.add(spark);
+
+  group.add(grenadeMesh);
+
+  // Ground telegraph danger ring
+  const targetGroup = new THREE.Group();
+  const ringMat = new THREE.MeshBasicMaterial({
+    color: 0xef4444,
+    transparent: true,
+    opacity: 0.85,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  const outerRing = new THREE.Mesh(
+    new THREE.RingGeometry(radius - 0.18, radius, 32),
+    ringMat,
+  );
+  outerRing.rotation.x = -Math.PI / 2;
+  outerRing.position.y = 0.04;
+  targetGroup.add(outerRing);
+
+  const fillMat = new THREE.MeshBasicMaterial({
+    color: 0xf97316,
+    transparent: true,
+    opacity: 0.28,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  const fillDisc = new THREE.Mesh(new THREE.CircleGeometry(radius - 0.16, 32), fillMat);
+  fillDisc.rotation.x = -Math.PI / 2;
+  fillDisc.position.y = 0.035;
+  fillDisc.scale.setScalar(0.05);
+  targetGroup.add(fillDisc);
+
+  group.add(targetGroup);
+
+  return { group, grenadeMesh, targetGroup, fillDisc, fillMat, ringMat };
 }
 
 export function createGiantBoss(maxHp: number, shadowMat: THREE.MeshBasicMaterial): BossVisual {
@@ -405,24 +487,34 @@ export function createGiantBoss(maxHp: number, shadowMat: THREE.MeshBasicMateria
     roughness: 0.28,
   });
 
-  // Muscular Legs + Red Combat Boots
-  [-0.95, 0.95].forEach((lx) => {
+  // Articulated Muscular Legs + Red Combat Boots (hip-pivoted for walking animation)
+  const buildBossLeg = (lx: number): THREE.Group => {
+    const legPivot = new THREE.Group();
+    legPivot.position.set(lx, 1.85, 0);
+
     const thigh = new THREE.Mesh(new THREE.CapsuleGeometry(0.48, 0.72, 6, 12), skinMat);
-    thigh.position.set(lx, 1.38, 0.05);
+    thigh.position.set(0, -0.47, 0.05);
     thigh.castShadow = true;
-    bodyPivot.add(thigh);
+    legPivot.add(thigh);
 
     const calf = new THREE.Mesh(new THREE.CapsuleGeometry(0.4, 0.65, 6, 12), skinMat);
-    calf.position.set(lx, 0.72, -0.05);
+    calf.position.set(0, -1.13, -0.05);
     calf.castShadow = true;
-    bodyPivot.add(calf);
+    legPivot.add(calf);
 
     const boot = new THREE.Mesh(new THREE.CapsuleGeometry(0.42, 0.48, 6, 10), redShortsMat);
     boot.rotation.x = Math.PI / 2;
-    boot.position.set(lx, 0.26, 0.22);
+    boot.position.set(0, -1.59, 0.22);
     boot.castShadow = true;
-    bodyPivot.add(boot);
-  });
+    legPivot.add(boot);
+
+    return legPivot;
+  };
+
+  const leftLeg = buildBossLeg(-0.95);
+  const rightLeg = buildBossLeg(0.95);
+  bodyPivot.add(leftLeg);
+  bodyPivot.add(rightLeg);
 
   // Tattered Red Shorts + Hem Rings
   const shorts = new THREE.Mesh(new THREE.CylinderGeometry(1.52, 1.78, 1.38, 18), redShortsMat);
@@ -597,7 +689,7 @@ export function createGiantBoss(maxHp: number, shadowMat: THREE.MeshBasicMateria
   hpLabel.sprite.renderOrder = 6;
   group.add(hpLabel.sprite);
 
-  return { group, hpLabel, leftArm, rightArm, bodyPivot };
+  return { group, hpLabel, leftArm, rightArm, leftLeg, rightLeg, bodyPivot };
 }
 
 export class InstancedCrowdRenderer {

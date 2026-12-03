@@ -4,16 +4,36 @@ export class SoundEngine {
   private compressor: DynamicsCompressorNode | null = null;
   private noiseBuffer: AudioBuffer | null = null;
   private muted = false;
+  private volume = 0.6;
   private lastTimes: Record<string, number> = {};
 
   public isMuted(): boolean {
     return this.muted;
   }
 
+  public getVolume(): number {
+    return this.volume;
+  }
+
+  public setVolume(vol: number): void {
+    this.volume = Math.max(0, Math.min(1, vol));
+    if (this.masterGain && this.ctx) {
+      this.masterGain.gain.setTargetAtTime(
+        this.muted ? 0 : this.volume,
+        this.ctx.currentTime,
+        0.02,
+      );
+    }
+  }
+
   public setMuted(mute: boolean): void {
     this.muted = mute;
     if (this.masterGain && this.ctx) {
-      this.masterGain.gain.setTargetAtTime(mute ? 0 : 0.6, this.ctx.currentTime, 0.02);
+      this.masterGain.gain.setTargetAtTime(
+        mute ? 0 : this.volume,
+        this.ctx.currentTime,
+        0.02,
+      );
     }
   }
 
@@ -36,7 +56,10 @@ export class SoundEngine {
       this.compressor.release.setValueAtTime(0.15, this.ctx.currentTime);
 
       this.masterGain = this.ctx.createGain();
-      this.masterGain.gain.setValueAtTime(this.muted ? 0 : 0.6, this.ctx.currentTime);
+      this.masterGain.gain.setValueAtTime(
+        this.muted ? 0 : this.volume,
+        this.ctx.currentTime,
+      );
 
       this.compressor.connect(this.masterGain);
       this.masterGain.connect(this.ctx.destination);
@@ -255,6 +278,66 @@ export class SoundEngine {
     gain.connect(out);
     osc.start(now);
     osc.stop(now + 0.09);
+  }
+
+  public playGrenadeLaunch(): void {
+    if (!this.canPlay('grenadeLaunch', 0.18)) return;
+    const ctx = this.ctx!;
+    const out = this.compressor!;
+    const now = ctx.currentTime;
+
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(160, now);
+    osc.frequency.exponentialRampToValueAtTime(340, now + 0.09);
+    osc.frequency.exponentialRampToValueAtTime(120, now + 0.22);
+
+    gain.gain.setValueAtTime(0.24, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+
+    osc.connect(gain);
+    gain.connect(out);
+    osc.start(now);
+    osc.stop(now + 0.25);
+  }
+
+  public playGrenadeExplosion(): void {
+    if (!this.canPlay('grenadeExplode', 0.1)) return;
+    const ctx = this.ctx!;
+    const out = this.compressor!;
+    const now = ctx.currentTime;
+
+    if (this.noiseBuffer) {
+      const src = ctx.createBufferSource();
+      src.buffer = this.noiseBuffer;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(1100, now);
+      filter.frequency.exponentialRampToValueAtTime(140, now + 0.34);
+
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.42, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.36);
+
+      src.connect(filter);
+      filter.connect(gain);
+      gain.connect(out);
+      src.start(now);
+      src.stop(now + 0.38);
+    }
+
+    const boom = ctx.createOscillator();
+    const boomGain = ctx.createGain();
+    boom.type = 'sine';
+    boom.frequency.setValueAtTime(135, now);
+    boom.frequency.exponentialRampToValueAtTime(42, now + 0.26);
+    boomGain.gain.setValueAtTime(0.35, now);
+    boomGain.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
+    boom.connect(boomGain);
+    boomGain.connect(out);
+    boom.start(now);
+    boom.stop(now + 0.3);
   }
 
   public playBossDefeat(): void {

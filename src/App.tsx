@@ -1,20 +1,40 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { GameHUD } from './components/GameHUD';
 import { BridgeGameEngine } from './game/engine';
-import { HudSnapshot, MAX_STAGES, ScreenPopup, WEAPONS } from './game/types';
+import {
+  GameSettings,
+  HudSnapshot,
+  ScreenPopup,
+  UpgradeKey,
+  WEAPONS,
+} from './game/types';
 
 const INITIAL_HUD: HudSnapshot = {
   phase: 'menu',
   stage: 1,
-  maxStages: MAX_STAGES,
-  unlockedStage: 1,
-  campaignCleared: false,
   difficultyMultiplier: 1.0,
   progress: 0,
   squadCount: 1,
   peakSquad: 1,
   weaponLevel: 1,
   weaponName: WEAPONS[0].name,
+  equippedStartingWeapon: 1,
+  unlockedWeapons: [1],
+  coins: 0,
+  runCoins: 0,
+  upgrades: {
+    startSquad: 0,
+    firepower: 0,
+    fireRate: 0,
+    coinBonus: 0,
+  },
+  settings: {
+    soundEnabled: true,
+    volume: 0.75,
+    sensitivity: 1.0,
+    controlMode: 'drag',
+    highQuality: true,
+  },
   score: 0,
   bestScore: 0,
   enemiesDefeated: 0,
@@ -60,16 +80,16 @@ export default function App() {
     engineRef.current?.startGame();
   }, []);
 
-  const handleSelectStage = useCallback((stage: number) => {
-    engineRef.current?.selectStage(stage);
+  const handleRestartLevel = useCallback(() => {
+    engineRef.current?.restartCurrentLevel();
+  }, []);
+
+  const handleRestartFromLevel1 = useCallback(() => {
+    engineRef.current?.restartFromLevel1();
   }, []);
 
   const handleGoToMenu = useCallback(() => {
     engineRef.current?.goToMenu();
-  }, []);
-
-  const handleRestart = useCallback(() => {
-    engineRef.current?.restartGame();
   }, []);
 
   const handleTogglePause = useCallback(() => {
@@ -78,6 +98,22 @@ export default function App() {
 
   const handleToggleMute = useCallback(() => {
     engineRef.current?.toggleMute();
+  }, []);
+
+  const handleUnlockOrEquipWeapon = useCallback((level: number) => {
+    engineRef.current?.unlockOrEquipWeapon(level);
+  }, []);
+
+  const handleBuyUpgrade = useCallback((key: UpgradeKey) => {
+    engineRef.current?.buyUpgrade(key);
+  }, []);
+
+  const handleUpdateSettings = useCallback((patch: Partial<GameSettings>) => {
+    engineRef.current?.updateSettings(patch);
+  }, []);
+
+  const handleResetProgress = useCallback(() => {
+    engineRef.current?.resetProgress();
   }, []);
 
   return (
@@ -93,11 +129,15 @@ export default function App() {
         hud={hud}
         popups={popups}
         onStart={handleStart}
-        onSelectStage={handleSelectStage}
+        onRestartLevel={handleRestartLevel}
+        onRestartFromLevel1={handleRestartFromLevel1}
         onGoToMenu={handleGoToMenu}
-        onRestart={handleRestart}
         onTogglePause={handleTogglePause}
         onToggleMute={handleToggleMute}
+        onUnlockOrEquipWeapon={handleUnlockOrEquipWeapon}
+        onBuyUpgrade={handleBuyUpgrade}
+        onUpdateSettings={handleUpdateSettings}
+        onResetProgress={handleResetProgress}
       />
     </main>
   );
