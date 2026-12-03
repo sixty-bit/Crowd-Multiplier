@@ -1,0 +1,6 @@
+{
+  "name": "Bridge Brigade",
+  "description": "3D crowd multiplier bridge runner shooter with separation physics, weapon upgrades, giant boss battles, and procedural Web Audio sound.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
